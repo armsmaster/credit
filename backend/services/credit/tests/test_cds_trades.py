@@ -120,3 +120,47 @@ def test_hand_edited_rows():
         TradeApp._normalise_rows(None, gap, terms, generated)
     same, edited3 = TradeApp._normalise_rows(None, [dict(r) for r in generated], terms, generated)
     assert not edited3 and [r["amount"] for r in same] == pytest.approx([r["amount"] for r in generated])
+
+
+def _bd_meta(bd):
+    from datetime import datetime, timezone
+
+    return {**bd, "trade": {"external_id": "T/1", "entity_code": "VEB", "entity_name": "ВЭБ.РФ", "version": 1},
+            "valuation": {"calculated_at": datetime(2026, 12, 1, tzinfo=timezone.utc), "trigger_title": "итог дня"},
+            "check": {k: {"stored": 0.0, "recomputed": 0.0, "diff": 0.0} for k in ("npv", "clean", "accrued", "par_spread_bp", "cs01")},
+            "discount_curve": {"code": "RUB"}, "note": None}
+
+
+@pytest.mark.parametrize("d", [T, date(2027, 2, 1), date(2027, 3, 22)])
+def test_breakdown_reproduces_the_valuation(d):
+    from credit_service.cds.export_xlsx import build_trade_valuation
+    from credit_service.cds.trades import breakdown_of
+
+    v, snap = _version(), _snap()
+    out, bd = value_on(v, d, snap, CFG), breakdown_of(v, d, snap, CFG)
+    tot = bd["totals"]
+    for k in ("npv", "clean", "accrued", "cs01", "par_spread_bp"):
+        assert tot[k] == pytest.approx(out[k], rel=1e-12, abs=1e-9)
+    assert tot["rpv01_coupons"] + tot["rpv01_aod"] == pytest.approx(tot["rpv01_dirty"], rel=1e-12)
+    assert (1 - bd["recovery"]) * tot["protection_integral"] == pytest.approx(tot["v_prot"], rel=1e-12)
+    assert sum(p["amount"] for p in bd["protection_pieces"]) == pytest.approx(tot["protection_pv"], rel=1e-12)
+    assert sum(r.get("pv_amount", 0) + r.get("aod_amount", 0) for r in bd["periods"]) == pytest.approx(tot["premium_pv"], rel=1e-12)
+    assert [r["state"] for r in bd["periods"]].count("current") <= 1
+    assert bd["accrual"]["kind"] == ("rebate" if d == T else "current_period")
+    assert build_trade_valuation(_bd_meta(bd))[:2] == b"PK"  # a valid xlsx (zip)
+
+
+def test_breakdown_with_a_manual_amount_and_exclusive_last_period():
+    from credit_service.cds.export_xlsx import build_trade_valuation
+    from credit_service.cds.trades import breakdown_of, curve_inputs_of, snapshot_from_inputs, _context
+
+    v = _version(params={"last_period_inclusive": False})
+    v.schedule["rows"][3] = {**v.schedule["rows"][3], "amount": 300_000.0, "year_frac": 0.3, "manual": True}
+    d, snap = date(2027, 1, 15), _snap()
+    out, bd = value_on(v, d, snap, CFG), breakdown_of(v, d, snap, CFG)
+    assert bd["totals"]["npv"] == pytest.approx(out["npv"], rel=1e-12) and bd["periods"][3]["manual"]
+    assert bd["periods"][-1]["end_excl"] == bd["periods"][-1]["accrual_end"]  # the expiration day is not accrued
+    # stored curve inputs rebuild the same curve
+    again = value_on(v, d, snapshot_from_inputs(curve_inputs_of(_context(v, d, snap, CFG), CFG)), CFG)
+    assert again["npv"] == pytest.approx(out["npv"], rel=1e-13)
+    assert build_trade_valuation(_bd_meta(bd))[:2] == b"PK"

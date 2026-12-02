@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import date
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from cds_common.auth import Principal, require_operator, require_viewer
 from cds_common.db import get_session
+from cds_common.xlsx import XLSX_MEDIA_TYPE
 
+from . import export_xlsx
 from .trades import TradeApp
 
 router = APIRouter(prefix="/cds/trades", tags=["cds-trades"])
@@ -142,6 +145,25 @@ def revalue_one(trade_id: uuid.UUID, date_: date | None = Query(None, alias="dat
     app.value_trade(trade, date_ or app.settings.today(), "manual", user)
     app.s.commit()
     return app.detail(trade_id)
+
+
+@router.get("/{trade_id}/breakdown")
+def breakdown(trade_id: uuid.UUID, valuation_id: int | None = Query(None, description="Оценка; пусто — последняя"),
+              app: TradeApp = Depends(get_trades), _: Principal = Depends(require_viewer)) -> dict[str, Any]:
+    """Step-by-step calculation of a stored valuation: curves on the date, premium leg by period, protection leg by
+    sub-interval, accrued, the assembly of NPV and the check against the stored value."""
+    return app.breakdown(trade_id, valuation_id)
+
+
+@router.get("/{trade_id}/breakdown/export.xlsx")
+def breakdown_excel(trade_id: uuid.UUID, valuation_id: int | None = Query(None, description="Оценка; пусто — последняя"),
+                    app: TradeApp = Depends(get_trades), _: Principal = Depends(require_viewer)) -> Response:
+    """The same calculation as an Excel workbook with live formulas (for reconciliation with other systems)."""
+    bd = app.breakdown(trade_id, valuation_id)
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", bd["trade"]["external_id"]).strip("_") or "trade"
+    name = f"CDS_trade_{safe}_{bd['valuation_date']}.xlsx"
+    return Response(export_xlsx.build_trade_valuation(bd), media_type=XLSX_MEDIA_TYPE,
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
 @router.get("/{trade_id}/valuations")

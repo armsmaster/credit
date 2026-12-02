@@ -691,3 +691,83 @@ export interface TradeMaturities {
   mode: 'standard' | 'custom'
   tenors: { tenor: string; maturity: string }[]
 }
+
+export interface TradeBreakdownPeriod {
+  n: number
+  accrual_start: string
+  accrual_end: string
+  pay_date: string
+  end_excl: string
+  days: number
+  year_frac: number
+  manual: boolean
+  amount: number
+  state: 'past' | 'current' | 'future'
+  observation?: string
+  df_pay?: number
+  survival?: number
+  pv_unit?: number
+  aod_unit?: number
+  pv_amount?: number
+  aod_amount?: number
+}
+
+export interface TradeBreakdownPiece {
+  a: number
+  b: number
+  lam: number
+  f: number
+  q_a: number
+  p_a: number
+  value: number
+  date_a: string
+  date_b: string
+  amount: number
+}
+
+export interface TradeBreakdown {
+  valuation_date: string
+  curve_date: string
+  stale_days: number
+  recovery: number
+  coupon: number
+  notional: number
+  sign: number
+  side: 'buyer' | 'seller'
+  conventions: { day_count: string; last_period_inclusive: boolean; protection_from_effective: boolean; step_in_lag_cd: number }
+  trade_date: string
+  effective_date: string
+  maturity: string
+  protection_start: string
+  step_in: string
+  settle_date: string
+  df_settle: number
+  accrual: { kind: 'rebate' | 'current_period'; start: string | null; end: string | null; year_frac: number; amount: number }
+  hazard: { t: number; lambda: number; date: string; survival: number }[]
+  discount_nodes: { date: string; df: number }[]
+  periods: TradeBreakdownPeriod[]
+  protection_pieces: TradeBreakdownPiece[]
+  totals: {
+    protection_integral: number
+    v_prot: number
+    rpv01_coupons: number
+    rpv01_aod: number
+    rpv01_dirty: number
+    premium_unit: number
+    pv_dirty_unit: number
+    rpv01_clean: number
+    par_spread_bp: number
+    protection_pv: number
+    premium_pv: number
+    npv: number
+    accrued: number
+    clean: number
+    cs01: number
+  }
+  trade: { id: string; external_id: string; entity_code: string; entity_name: string; version: number; schedule_mode: string; schedule_edited: boolean }
+  valuation: TradeValuation
+  exact: boolean
+  note: string | null
+  check: Record<string, { stored: number; recomputed: number; diff: number }>
+  discount_curve: { code: string; as_of_date: string } | null
+}

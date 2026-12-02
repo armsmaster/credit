@@ -146,8 +146,10 @@ class _Detail:
             ("κ", 9, "dα/dt: 365/дней в году для ACT/ACT."), ("Значение Excel", 13, None), ("Значение (система)", 13, None), ("Сверка", 10, None),
         ])
 
-    def add_contract(self, key: str, schedule: list[dict[str, Any]], protection_start: date, maturity: date) -> dict[str, Any]:
-        """Schedule rows and integral pieces of one contract; returns the cell ranges for the summary formulas."""
+    def add_contract(self, key: str, schedule: list[dict[str, Any]], protection_start: date, maturity: date,
+                     last_inclusive: bool = True) -> dict[str, Any]:
+        """Schedule rows and integral pieces of one contract; returns the cell ranges for the summary formulas.
+        A row with "manual": True keeps its stored accrual fraction (a coupon amount typed by hand) instead of the formula."""
         ws, wp, dc_name = self.sched, self.pieces, self.day_count
         first_s = self.sched_row
         periods = []
@@ -161,9 +163,13 @@ class _Detail:
             X.put(ws, r, 3, start, fmt=X.DATE, fill=X.SYSTEM)
             X.put(ws, r, 4, end, fmt=X.DATE, fill=X.SYSTEM)
             X.put(ws, r, 5, pay, fmt=X.DATE, fill=X.SYSTEM)
-            X.put(ws, r, 6, f"=D{r}+1" if last else f"=D{r}", fmt=X.DATE)
+            X.put(ws, r, 6, f"=D{r}+1" if last and last_inclusive else f"=D{r}", fmt=X.DATE)
             X.put(ws, r, 7, f"=F{r}-C{r}")
-            X.put(ws, r, 8, "=" + _yf(dc_name, f"C{r}", f"F{r}"), fmt=X.NUM6)
+            if row.get("manual"):
+                X.put(ws, r, 8, row["year_frac"], fmt=X.NUM6, fill=X.SYSTEM,
+                      comment="Сумма купона введена вручную: α = сумма / (N·c), а не доля года по датам.")
+            else:
+                X.put(ws, r, 8, "=" + _yf(dc_name, f"C{r}", f"F{r}"), fmt=X.NUM6)
             X.put(ws, r, 9, row["year_frac"], fmt=X.NUM6, fill=X.SYSTEM)
             X.put(ws, r, 10, f"=H{r}-I{r}", fmt=X.TINY, fill=X.CHECK)
             if row.get("observation"):
@@ -184,7 +190,7 @@ class _Detail:
         one = timedelta(days=1)
         for j, p in enumerate(periods, start=1):
             is_last = j == len(periods)
-            end_excl = p.accrual_end + one if is_last else p.accrual_end
+            end_excl = p.accrual_end + one if is_last and last_inclusive else p.accrual_end
             if end_excl <= protection_start + one:
                 continue
             obs = end_excl - one
@@ -476,3 +482,94 @@ def build_daily(as_of: date, rows: list[tuple[Any, dict[str, Any]]], codes: dict
             c.font = X.BOLD
             sheet.column_dimensions[c.column_letter].width = max(12, len(str(c.value)) + 2)
     return X.save(wb)
+
+
+def build_trade_valuation(bd: dict[str, Any]) -> bytes:
+    """Calculation detail of a trade's theoretical value on a date (see trades.breakdown_of): the CDS curve moved to the
+    valuation date, the trade's own schedule, exact leg integrals and the assembly of NPV, accrued, clean value, par
+    spread, RPV01 and CS01 — live formulas, each compared with the system."""
+    tr, val = bd["trade"], bd["valuation"]
+    d = date.fromisoformat(bd["valuation_date"])
+    conv = bd["conventions"]
+    book = _Detail(f"Сделка CDS {tr['external_id']}: оценка на {d:%d.%m.%Y}",
+                   f"{tr['entity_code']} — {tr['entity_name']} · версия сделки {tr['version']} · расчёт {val['calculated_at']:%d.%m.%Y %H:%M} "
+                   f"({val['trigger_title']}) · выгружено {datetime.now(timezone.utc):%d.%m.%Y %H:%M} UTC",
+                   d, bd["recovery"], bd["hazard"], bd["discount_nodes"], conv["day_count"])
+    ws = book.summary
+    curve_note = (f"CDS-кривая на {date.fromisoformat(bd['curve_date']):%d.%m.%Y}"
+                  + (f", перенесена на дату оценки ({bd['stale_days']} дн.): Q_D = Q_C/Q_C(D), DF_D = DF_C/DF_C(D)" if bd["stale_days"] else ""))
+    rows = [
+        ("Сторона", "покупатель защиты" if bd["side"] == "buyer" else "продавец защиты", None, None),
+        ("Номинал N", bd["notional"], "#,##0.00", "NOTIONAL"),
+        ("Купон c", bd["coupon"], "0.0000%", "CPN"),
+        ("Знак", bd["sign"], "0", "SIGN"),
+        ("Дата сделки", date.fromisoformat(bd["trade_date"]), X.DATE, None),
+        ("Дата начала срока", date.fromisoformat(bd["effective_date"]), X.DATE, None),
+        ("Дата экспирации", date.fromisoformat(bd["maturity"]), X.DATE, None),
+        ("Дата оценки D", d, X.DATE, None),
+        ("Кривая", curve_note, None, None),
+        ("Дисконтирование", (bd.get("discount_curve") or {}).get("code") or "—", None, None),
+        ("Конвенции", f"купон {conv['day_count']}; последний период {'включает' if conv['last_period_inclusive'] else 'не включает'} "
+                      f"дату экспирации; step-in = D + {conv['step_in_lag_cd']} к.д.", None, None),
+    ]
+    for i, (label, value, fmt, name) in enumerate(rows):
+        X.kv(ws, 5 + i, label, value, fmt=fmt)
+        if name:
+            X.name(book.wb, name, X.ref(ws, 2, 5 + i))
+    if bd.get("note"):
+        X.put(ws, 5 + len(rows), 1, bd["note"], font=X.MUTED)
+
+    sched_rows = [{**r, "observation": r.get("observation")} for r in bd["periods"]]
+    book.add_contract("сделка", sched_rows, date.fromisoformat(bd["protection_start"]), date.fromisoformat(bd["maturity"]),
+                      last_inclusive=conv["last_period_inclusive"])
+
+    r0 = 19
+    X.put(ws, r0, 1, "Сборка стоимости", bold=True)
+    X.header(ws, r0 + 1, [("Показатель", 44, None), ("Excel", 18, None), ("Система", 18, None), ("Расхождение", 13, None)])
+    acc, tot = bd["accrual"], bd["totals"]
+    r = r0 + 2
+    X.put(ws, r, 1, "Начало начисления купона", comment="Ребейт (оценка на дату сделки) или начало периода, содержащего дату step-in (ISDA).")
+    X.put(ws, r, 2, date.fromisoformat(acc["start"]) if acc["start"] else None, fmt=X.DATE, fill=X.SYSTEM)
+    X.put(ws, r + 1, 1, "Конец начисления (искл.)", comment="Конец ребейта или дата step-in = D + 1 к.д.")
+    X.put(ws, r + 1, 2, date.fromisoformat(acc["end"]) if acc["end"] else None, fmt=X.DATE, fill=X.SYSTEM)
+    X.put(ws, r + 2, 1, "Дата расчётов (дисконт накопленного купона)", comment="На дату сделки — дата первоначального платежа, позже — дата оценки.")
+    X.put(ws, r + 2, 2, date.fromisoformat(bd["settle_date"]), fmt=X.DATE, fill=X.SYSTEM)
+    s0, e0, st = f"B{r}", f"B{r + 1}", f"B{r + 2}"
+    a = {}
+    items = [
+        ("acc", "α накопленного купона", f"=IF({s0}=\"\",0,{_yf(conv['day_count'], s0, e0)})", acc["year_frac"], X.NUM6, "Доля года от начала до конца начисления."),
+        ("dfs", "DF(дата расчётов)", "=" + _df(f"(({st}-VAL)/365)"), bd["df_settle"], X.DF9, None),
+        ("vprot", "V_prot на ед. номинала", '=(1-REC)*SUMIFS(P_VALUE,P_KEY,"сделка",P_LEG,"защита")', tot["v_prot"], X.DF9,
+         "(1 − R) · Σ интегралов ноги защиты (лист «Интегралы»)."),
+        ("rpv", "RPV01 грязный", '=SUMIF(S_KEY,"сделка",S_PV)+SUMIF(S_KEY,"сделка",S_AOD)', tot["rpv01_dirty"], X.DF9,
+         "Σ α·DF·Q по будущим купонам + Σ AoD (лист «График»)."),
+        ("pv", "PV грязная на ед. номинала", "={vprot}-CPN*{rpv}", tot["pv_dirty_unit"], X.DF9, "V_prot − c · RPV01 грязный."),
+        ("npv", "NPV, ₽", "=SIGN*NOTIONAL*{pv}", tot["npv"], "#,##0.00", "Знак · N · PV."),
+        ("acc_rub", "Накопленный купон, ₽", "=-SIGN*NOTIONAL*CPN*{acc}*{dfs}", tot["accrued"], "#,##0.00",
+         "Купон, начисленный и причитающийся с покупателя: −знак · N · c · α · DF."),
+        ("clean", "Чистая стоимость, ₽", "={npv}-{acc_rub}", tot["clean"], "#,##0.00", "NPV − накопленный купон."),
+        ("rpvc", "RPV01 чистый", "={rpv}-{acc}*{dfs}", tot["rpv01_clean"], X.DF9, None),
+        ("par", "Par spread остатка, б.п.", "={vprot}/{rpvc}*10000", tot["par_spread_bp"], X.BP, "V_prot / RPV01 чистый."),
+        ("cs01", "CS01, ₽", "=SIGN*NOTIONAL*{rpvc}/10000", tot["cs01"], "#,##0.00", "≈ знак · N · RPV01 чистый · 1 б.п."),
+    ]
+    r = r0 + 5
+    for key, label, formula, system, fmt, comment in items:
+        a[key] = f"B{r}"
+        X.put(ws, r, 1, label, comment=comment)
+        X.put(ws, r, 2, formula.format(**a), fmt=fmt)
+        X.put(ws, r, 3, system, fmt=fmt, fill=X.SYSTEM)
+        X.put(ws, r, 4, f"=B{r}-C{r}", fmt=X.TINY, fill=X.CHECK)
+        r += 1
+    X.check_format(ws, f"D{r0 + 5}:D{r - 1}", 1e-6)
+    r += 1
+    X.put(ws, r, 1, "Сохранённая оценка", bold=True)
+    labels = {"npv": "NPV, ₽", "clean": "Чистая, ₽", "accrued": "Накопленный купон, ₽", "par_spread_bp": "Par spread, б.п.", "cs01": "CS01, ₽"}
+    for k, label in labels.items():
+        r += 1
+        c = bd["check"][k]
+        X.put(ws, r, 1, label)
+        X.put(ws, r, 2, c["recomputed"], fmt="#,##0.00" if "б.п." not in label else X.BP, fill=X.SYSTEM)
+        X.put(ws, r, 3, c["stored"], fmt="#,##0.00" if "б.п." not in label else X.BP, fill=X.SYSTEM)
+        X.put(ws, r, 4, f"=B{r}-C{r}", fmt=X.TINY, fill=X.CHECK)
+    X.put(ws, r + 1, 1, "Пересчёт (B) против значения, сохранённого при оценке (C).", font=X.MUTED)
+    return book.finish()

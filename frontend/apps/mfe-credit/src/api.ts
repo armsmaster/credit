@@ -25,6 +25,7 @@ import type {
   RateCurveDef,
   Settings,
   Snapshot,
+  TradeBreakdown,
   TradeDetail,
   TradeInput,
   TradeMaturities,
@@ -140,6 +141,10 @@ export const api = {
     revalueAll: (date?: string) =>
       http().post<{ date: string; valued: number; skipped: string[] }>(`${BASE}/cds/trades/revalue${date ? `?date=${date}` : ''}`),
     valuations: (id: string, date?: string) => http().get<TradeValuation[]>(`${BASE}/cds/trades/${enc(id)}/valuations`, { date }),
+    breakdown: (id: string, valuationId?: number | null) =>
+      http().get<TradeBreakdown>(`${BASE}/cds/trades/${enc(id)}/breakdown`, { valuation_id: valuationId ?? undefined }),
+    breakdownExcel: (id: string, valuationId?: number | null) =>
+      downloadFile(`${BASE}/cds/trades/${enc(id)}/breakdown/export.xlsx${valuationId ? `?valuation_id=${valuationId}` : ''}`),
   },
   calendars: {
     list: () => http().get<CalendarInfo[]>(`${BASE}/calendars`),

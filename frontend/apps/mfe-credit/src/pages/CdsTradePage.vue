@@ -84,8 +84,15 @@
           <el-table-column label="Накоп. купон, ₽" min-width="120" align="right"><template #default="{ row }">{{ money(row.accrued) }}</template></el-table-column>
           <el-table-column label="Par, б.п." width="84" align="right"><template #default="{ row }">{{ num(row.par_spread_bp, 2) }}</template></el-table-column>
           <el-table-column label="CS01, ₽" min-width="110" align="right"><template #default="{ row }">{{ money(row.cs01) }}</template></el-table-column>
+          <el-table-column width="76" align="center">
+            <template #default="{ row }"><el-button link type="primary" size="small" @click="showBreakdown(row.id)">разбор</el-button></template>
+          </el-table-column>
         </el-table>
       </el-card>
+
+      <div ref="breakdownEl">
+        <TradeBreakdown v-if="t.latest_valuation" v-model="breakdownId" class="mt" :trade-id="t.id" :valuations="breakdownOptions" :reload-key="reloadKey" />
+      </div>
 
       <div class="grid even mt">
         <el-card shadow="never">
@@ -126,6 +133,7 @@ import { formatDate, getPlatform, Role } from '@cds/platform'
 
 import { api } from '../api'
 import EChart from '../components/EChart.vue'
+import TradeBreakdown from '../components/TradeBreakdown.vue'
 import { amountShort, num } from '../format'
 import type { TradeDetail, TradeRow, TradeValuation } from '../types'
 
@@ -137,6 +145,20 @@ const loading = ref(false)
 const busy = ref(false)
 const allRecords = ref(false)
 const records = ref<TradeValuation[]>([])
+const breakdownId = ref<number | null>(null)
+const breakdownEl = ref<HTMLElement>()
+const reloadKey = ref(0)
+const breakdownOptions = computed(() => {
+  const all = [...(allRecords.value ? records.value : t.value?.valuations ?? [])]
+  const lv = t.value?.latest_valuation
+  if (lv && !all.some((v) => v.id === lv.id)) all.push(lv)
+  return all
+})
+
+function showBreakdown(id: number) {
+  breakdownId.value = id
+  breakdownEl.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
 
 const money = (v: number) => v.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const sign = (v: number) => (v > 0 ? 'pos' : v < 0 ? 'neg' : '')
@@ -194,6 +216,8 @@ async function act(fn: () => Promise<TradeDetail>, msg: string) {
   try {
     t.value = await fn()
     await loadRecords()
+    breakdownId.value = null
+    reloadKey.value++
     ElMessage.success(msg)
   } catch (e: any) {
     ElMessage.error(e.message)

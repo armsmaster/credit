@@ -34,7 +34,8 @@ from ..models import CdsEntity, CdsHistory, CdsState, CdsTrade, CdsTradeTag, Cds
 from .application import CdsApp
 from dateutil.relativedelta import relativedelta
 
-from .isda import SPFI, TENOR_MONTHS, DiscountCurve, HazardCurve, cds_legs, price_legs, standard_maturity, with_settings, yf_act365f
+from .isda import (SPFI, TENOR_MONTHS, DiscountCurve, HazardCurve, cds_legs, price_legs, protection_pieces, standard_maturity,
+                   with_settings, yf_act365f)
 from .schedule import ScheduleParams, generate, rows_of, schedule_from_rows
 
 audit = AuditLog("credit")
@@ -66,15 +67,14 @@ def rebase(hc: HazardCurve, dc: DiscountCurve, to: date) -> tuple[HazardCurve, D
     return hc2, DiscountCurve(to, later, [dc.df(d) / d0 for d in later])
 
 
-def value_on(version: CdsTradeVersion, d: date, snap: CdsState | CdsHistory, cfg: dict[str, Any]) -> dict[str, Any]:
-    """Theoretical value of a trade version on date d from a CDS curve snapshot (see the module docstring)."""
+def _context(version: CdsTradeVersion, d: date, snap: Any, cfg: dict[str, Any]) -> dict[str, Any]:
+    """Curves of the snapshot moved to d, conventions and the engine schedule of a trade version."""
     res, inputs = snap.result, snap.inputs
     c_date = snap.as_of_date
-    hc = HazardCurve(c_date, [float(h["t"]) for h in res["hazard"]], [float(h["lambda"]) for h in res["hazard"]])
+    hc0 = HazardCurve(c_date, [float(h["t"]) for h in res["hazard"]], [float(h["lambda"]) for h in res["hazard"]])
     nodes = inputs["discount"]["nodes"]
-    dc = DiscountCurve(c_date, [date.fromisoformat(n["date"]) for n in nodes], [float(n["df"]) for n in nodes])
-    hc, dc = rebase(hc, dc, d)
-    recovery = float(res["recovery"])
+    dc0 = DiscountCurve(c_date, [date.fromisoformat(n["date"]) for n in nodes], [float(n["df"]) for n in nodes])
+    hc, dc = rebase(hc0, dc0, d)
     params = ScheduleParams.from_dict(version.schedule_params)
     conv = with_settings(SPFI, day_count=params.day_count, last_period_inclusive=params.last_period_inclusive,
                          protection_from_effective=bool(cfg.get("protection_from_effective", False)))
@@ -83,10 +83,35 @@ def value_on(version: CdsTradeVersion, d: date, snap: CdsState | CdsHistory, cfg
                                date.fromisoformat(sch["settle_date"]),
                                date.fromisoformat(sch["rebate_start"]) if sch.get("rebate_start") else None,
                                date.fromisoformat(sch["rebate_end"]) if sch.get("rebate_end") else None)
-    coupon = version.coupon_bp / 1e4
-    sign = 1.0 if version.side == "buyer" else -1.0
-    n = version.notional
-    legs = cds_legs(sched, d, recovery, conv, dc, hc)
+    return {"res": res, "inputs": inputs, "c_date": c_date, "hc0": hc0, "dc0": dc0, "hc": hc, "dc": dc, "recovery": float(res["recovery"]),
+            "params": params, "conv": conv, "sched": sched, "coupon": version.coupon_bp / 1e4,
+            "sign": 1.0 if version.side == "buyer" else -1.0, "n": version.notional}
+
+
+def curve_inputs_of(ctx: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    """The CDS curve data a valuation used (on its own date C), stored with the valuation for an exact breakdown later."""
+    hc0, dc0 = ctx["hc0"], ctx["dc0"]
+    return {"curve_date": ctx["c_date"].isoformat(), "recovery": ctx["recovery"],
+            "hazard": [[t, lam] for t, lam in zip(hc0.times, hc0.lambdas)],
+            "discount": [[d.isoformat(), f] for d, f in zip(dc0.dates, dc0.dfs)],
+            "protection_from_effective": bool(cfg.get("protection_from_effective", False))}
+
+
+def snapshot_from_inputs(ci: dict[str, Any]) -> Any:
+    """A snapshot-like object rebuilt from stored curve inputs (see curve_inputs_of)."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(as_of_date=date.fromisoformat(ci["curve_date"]),
+                           result={"recovery": ci["recovery"], "hazard": [{"t": t, "lambda": lam} for t, lam in ci["hazard"]]},
+                           inputs={"discount": {"nodes": [{"date": d, "df": f} for d, f in ci["discount"]]}})
+
+
+def value_on(version: CdsTradeVersion, d: date, snap: CdsState | CdsHistory, cfg: dict[str, Any]) -> dict[str, Any]:
+    """Theoretical value of a trade version on date d from a CDS curve snapshot (see the module docstring)."""
+    ctx = _context(version, d, snap, cfg)
+    inputs, c_date, hc, dc, recovery = ctx["inputs"], ctx["c_date"], ctx["hc"], ctx["dc"], ctx["recovery"]
+    sch, coupon, sign, n = version.schedule, ctx["coupon"], ctx["sign"], ctx["n"]
+    legs = cds_legs(ctx["sched"], d, recovery, ctx["conv"], dc, hc)
     pr = price_legs(legs, coupon)
     npv = sign * n * pr["pv_dirty"]
     accrued = -sign * n * coupon * legs.accrued_frac * legs.df_settle  # premium accrued and owed by the buyer
@@ -101,9 +126,78 @@ def value_on(version: CdsTradeVersion, d: date, snap: CdsState | CdsHistory, cfg
             "recovery": recovery, "default_payment": sign * n * (1.0 - recovery), "protection_start": legs.protection_start.isoformat(),
             "curve_date": c_date.isoformat(), "curve_kind": "state" if isinstance(snap, CdsState) else "history",
             "curve_version": getattr(snap, "version", None), "stale_days": (d - c_date).days,
-            "discount": {k: inputs["discount"].get(k) for k in ("code", "as_of_date", "kind", "version")},
+            "discount": {k: (inputs["discount"].get(k) if isinstance(inputs["discount"], dict) else None) for k in ("code", "as_of_date", "kind", "version")},
             "next_payment": {"date": nxt["pay_date"], "amount": -sign * float(nxt["amount"])} if nxt else None,
+            "curve_inputs": curve_inputs_of(ctx, cfg),
         },
+    }
+
+
+def breakdown_of(version: CdsTradeVersion, d: date, snap: Any, cfg: dict[str, Any]) -> dict[str, Any]:
+    """Step-by-step calculation of the theoretical value on d: curves on d, premium leg by period, protection leg by
+    sub-interval, accrued premium and the assembly of NPV, clean value, par spread, RPV01 and CS01 (per unit notional
+    and in rubles with the trade's sign)."""
+    ctx = _context(version, d, snap, cfg)
+    hc, dc, recovery, conv, sched = ctx["hc"], ctx["dc"], ctx["recovery"], ctx["conv"], ctx["sched"]
+    coupon, sign, n = ctx["coupon"], ctx["sign"], ctx["n"]
+    legs = cds_legs(sched, d, recovery, conv, dc, hc)
+    pr = price_legs(legs, coupon)
+    one = timedelta(days=1)
+    by_period = {id(c["period"]): c for c in legs.coupons}
+    stored = version.schedule["rows"]
+    periods = []
+    for i, p in enumerate(sched.periods):
+        c = by_period.get(id(p))
+        last = i == len(sched.periods) - 1
+        end_excl = p.accrual_end + one if last and conv.last_period_inclusive else p.accrual_end
+        state = "future" if c else "past"
+        if c and p.accrual_start <= legs.step_in < end_excl:
+            state = "current"
+        row = {"n": i + 1, "accrual_start": p.accrual_start.isoformat(), "accrual_end": p.accrual_end.isoformat(),
+               "pay_date": p.pay_date.isoformat(), "end_excl": end_excl.isoformat(), "days": (end_excl - p.accrual_start).days,
+               "year_frac": p.year_frac, "manual": bool(stored[i].get("manual")) if i < len(stored) else False,
+               "amount": sign * -1.0 * n * coupon * p.year_frac, "state": state}
+        if c:
+            pv_unit = p.year_frac * c["df_pay"] * c["q_obs"]
+            row.update({"observation": c["observation"].isoformat(), "df_pay": c["df_pay"], "survival": c["q_obs"],
+                        "pv_unit": pv_unit, "aod_unit": c["aod"],
+                        "pv_amount": -sign * n * coupon * pv_unit, "aod_amount": -sign * n * coupon * c["aod"]})
+        periods.append(row)
+    t_ps, t_mat = yf_act365f(d, legs.protection_start), yf_act365f(d, version.maturity)
+    pieces = []
+    for x in protection_pieces(t_ps, t_mat, dc, hc):
+        pieces.append({**x, "date_a": (d + timedelta(days=round(x["a"] * 365))).isoformat(),
+                       "date_b": (d + timedelta(days=round(x["b"] * 365))).isoformat(),
+                       "amount": sign * n * (1.0 - recovery) * x["value"]})
+    if d <= sched.trade_date:
+        acc_kind, acc_start, acc_end = "rebate", sched.rebate_start, sched.rebate_end
+    else:
+        cur = next((p for p in sched.periods if p.accrual_start <= legs.step_in
+                    < (p.accrual_end + one if p is sched.periods[-1] and conv.last_period_inclusive else p.accrual_end)), None)
+        acc_kind, acc_start, acc_end = "current_period", (cur.accrual_start if cur else None), (legs.step_in if cur else None)
+    settle = sched.upfront_settle_date if d <= sched.trade_date else d
+    accrued = -sign * n * coupon * legs.accrued_frac * legs.df_settle
+    npv = sign * n * pr["pv_dirty"]
+    hazard = [{"t": t, "lambda": lam, "date": (d + timedelta(days=round(min(t, 60.0) * 365))).isoformat(), "survival": hc.survival_t(min(t, 60.0))}
+              for t, lam in zip(hc.times, hc.lambdas)]
+    return {
+        "valuation_date": d.isoformat(), "curve_date": ctx["c_date"].isoformat(), "stale_days": (d - ctx["c_date"]).days,
+        "recovery": recovery, "coupon": coupon, "notional": n, "sign": sign, "side": version.side,
+        "conventions": {"day_count": conv.day_count, "last_period_inclusive": conv.last_period_inclusive,
+                        "protection_from_effective": conv.protection_from_effective, "step_in_lag_cd": conv.step_in_lag_cd},
+        "trade_date": version.trade_date.isoformat(), "effective_date": version.effective_date.isoformat(),
+        "maturity": version.maturity.isoformat(), "protection_start": legs.protection_start.isoformat(), "step_in": legs.step_in.isoformat(),
+        "settle_date": settle.isoformat(), "df_settle": legs.df_settle,
+        "accrual": {"kind": acc_kind, "start": acc_start.isoformat() if acc_start else None, "end": acc_end.isoformat() if acc_end else None,
+                    "year_frac": legs.accrued_frac, "amount": accrued},
+        "hazard": hazard, "discount_nodes": [{"date": x.isoformat(), "df": f} for x, f in zip(dc.dates, dc.dfs)],
+        "periods": periods, "protection_pieces": pieces,
+        "totals": {"protection_integral": sum(x["value"] for x in pieces), "v_prot": pr["protection"],
+                   "rpv01_coupons": sum(r.get("pv_unit", 0.0) for r in periods), "rpv01_aod": sum(r.get("aod_unit", 0.0) for r in periods),
+                   "rpv01_dirty": pr["rpv01_dirty"], "premium_unit": coupon * pr["rpv01_dirty"], "pv_dirty_unit": pr["pv_dirty"],
+                   "rpv01_clean": pr["rpv01_clean"], "par_spread_bp": pr["par_spread"] * 1e4,
+                   "protection_pv": sign * n * pr["protection"], "premium_pv": -sign * n * coupon * pr["rpv01_dirty"],
+                   "npv": npv, "accrued": accrued, "clean": npv - accrued, "cs01": sign * n * pr["rpv01_clean"] * 1e-4},
     }
 
 
@@ -459,6 +553,61 @@ class TradeApp:
             "valuations": [self._valuation_out(r) for r in sorted(per_date.values(), key=lambda r: r.valuation_date)],
             "valuation_records": len(all_vals),
             "latest_valuation": self._valuation_out(all_vals[-1]) if all_vals else None,
+        }
+
+    # ------------------------------------------------------------------ calculation detail
+    def _snapshot_for(self, entity: CdsEntity, row: CdsTradeValuation) -> tuple[Any, bool, str | None]:
+        """The CDS curve a stored valuation used: exact when its inputs were stored or the curve version is immutable."""
+        det = row.details or {}
+        if det.get("curve_inputs"):
+            return snapshot_from_inputs(det["curve_inputs"]), True, None
+        if det.get("curve_kind") == "history" and det.get("curve_version"):
+            hist = self.s.scalars(select(CdsHistory).where(CdsHistory.entity_id == entity.id, CdsHistory.as_of_date == row.curve_date,
+                                                           CdsHistory.version == det["curve_version"])).first()
+            if hist is not None:
+                return hist, True, None
+        state = self.s.get(CdsState, entity.id)
+        if state is not None and state.as_of_date == row.curve_date and state.calculated_at <= row.calculated_at:
+            return state, True, None
+        hist = self.s.scalars(select(CdsHistory).where(CdsHistory.entity_id == entity.id, CdsHistory.as_of_date == row.curve_date)
+                              .order_by(CdsHistory.version.desc()).limit(1)).first()
+        note = ("Оценка рассчитана раньше, чем появилась детализация, без сохранения входных данных кривой, а CDS-кривая на "
+                f"{row.curve_date:%d.%m.%Y} с тех пор пересчитывалась: детализация — по последней версии этой кривой и может "
+                "немного отличаться от сохранённой оценки.")
+        if hist is not None:
+            return hist, False, note
+        if state is not None and state.as_of_date == row.curve_date:
+            return state, False, note
+        snap = self.cds.latest_on_or_before(entity, row.valuation_date)
+        if snap is None:
+            raise NotFound("CDS-кривая, по которой считалась оценка, не найдена")
+        return snap, False, note
+
+    def breakdown(self, trade_id: Any, valuation_id: int | None = None) -> dict[str, Any]:
+        trade = self.get(trade_id)
+        stmt = select(CdsTradeValuation).where(CdsTradeValuation.trade_id == trade.id)
+        if valuation_id is not None:
+            stmt = stmt.where(CdsTradeValuation.id == valuation_id)
+        row = self.s.scalars(stmt.order_by(CdsTradeValuation.calculated_at.desc()).limit(1)).first()
+        if row is None:
+            raise NotFound("Оценок сделки пока нет" if valuation_id is None else "Оценка не найдена")
+        version = self.s.scalars(select(CdsTradeVersion).where(CdsTradeVersion.trade_id == trade.id,
+                                                               CdsTradeVersion.version == row.trade_version)).one()
+        entity = self.s.get(CdsEntity, version.entity_id)
+        snap, exact, note = self._snapshot_for(entity, row)
+        ci = (row.details or {}).get("curve_inputs") or {}
+        cfg = {"protection_from_effective": ci.get("protection_from_effective", self.cds.config().get("protection_from_effective", False))}
+        bd = breakdown_of(version, row.valuation_date, snap, cfg)
+        stored = {k: getattr(row, k) for k in ("npv", "clean", "accrued", "par_spread_bp", "rpv01", "cs01")}
+        recomputed = {"npv": bd["totals"]["npv"], "clean": bd["totals"]["clean"], "accrued": bd["totals"]["accrued"],
+                      "par_spread_bp": bd["totals"]["par_spread_bp"], "rpv01": bd["totals"]["rpv01_clean"], "cs01": bd["totals"]["cs01"]}
+        return {
+            **bd,
+            "trade": {"id": trade.id, "external_id": trade.external_id, "entity_code": entity.code, "entity_name": entity.name,
+                      "version": version.version, "schedule_mode": version.schedule_params.get("mode"), "schedule_edited": version.schedule_edited},
+            "valuation": self._valuation_out(row), "exact": exact, "note": note,
+            "check": {k: {"stored": stored[k], "recomputed": recomputed[k], "diff": recomputed[k] - stored[k]} for k in stored},
+            "discount_curve": (row.details or {}).get("discount"),
         }
 
     def valuation_records(self, trade_id: Any, d: date | None = None) -> list[dict[str, Any]]:
