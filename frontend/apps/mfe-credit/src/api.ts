@@ -104,7 +104,9 @@ export const api = {
   cds: {
     meta: () => http().get<CdsMeta>(`${BASE}/cds/meta`),
     saveSettings: (s: Partial<CdsSettings>) => http().put<CdsSettings>(`${BASE}/cds/settings`, s),
-    entities: () => http().get<CdsEntity[]>(`${BASE}/cds/entities`),
+    entities: (quarterly = false) => http().get<CdsEntity[]>(`${BASE}/cds/entities`, { quarterly }),
+    series: (q: Pick<CdsContractRequest, 'entity_code' | 'as_of_date' | 'version' | 'trade_date'>) =>
+      http().get<{ ticker: string; maturity: string; tenor: string | null }[]>(`${BASE}/cds/calculator/series`, q),
     entity: (code: string) => http().get<CdsEntity>(`${BASE}/cds/entities/${enc(code)}`),
     createEntity: (e: Record<string, unknown>) => http().post<CdsEntity>(`${BASE}/cds/entities`, e),
     updateEntity: (code: string, e: Record<string, unknown>) => http().put<CdsEntity>(`${BASE}/cds/entities/${enc(code)}`, e),

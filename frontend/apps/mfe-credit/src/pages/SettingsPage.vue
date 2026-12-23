@@ -83,8 +83,18 @@
               <el-button v-if="isOperator" size="small" type="primary" :loading="savingCds" @click="saveCds">Сохранить</el-button>
             </div>
           </template>
-          <p class="muted small">Открытые вопросы к НКЦ и Сберу из спецификации заведены как настройки: ответ меняет параметр, а не код. После изменения CDS-кривые пересчитываются при следующем сохранении кривых или кнопкой «Пересчитать».</p>
+          <p class="muted small">Смена ролла пересчитает текущие активные CDS-кривые при сохранении. Остальные изменения применяются при следующем пересчёте.</p>
           <el-form label-position="top" :disabled="!isOperator" size="small">
+            <el-form-item label="Ролл стандартных сроков CDS (On-the-Run)">
+              <el-radio-group v-model="cds.roll" :disabled="!isAdmin">
+                <el-radio-button value="semiannual">Полугодовой</el-radio-button>
+                <el-radio-button value="quarterly">Квартальный</el-radio-button>
+              </el-radio-group>
+              <div class="muted small">
+                {{ cds.roll === 'quarterly' ? 'Якорь — ближайшая CDS-дата строго после даты начала срока.' : 'Смена серий 20 марта и 20 сентября. Якорные даты — 20 июня и 20 декабря.' }}
+                Сетка СПФИ остаётся квартальной. <span v-if="!isAdmin">Ролл меняет администратор.</span>
+              </div>
+            </el-form-item>
             <div class="two">
               <el-form-item label="Rq для конверсии QS ↔ PUF, %">
                 <el-input-number v-model="rqPct" :min="0" :max="95" :step="5" controls-position="right" />
@@ -138,6 +148,7 @@ import { num } from '../format'
 import type { CalendarInfo, CdsSettings, RateCurveDef, Settings } from '../types'
 
 const isOperator = getPlatform().hasRole(Role.Operator)
+const isAdmin = getPlatform().hasRole(Role.Admin)
 const loading = ref(false)
 const saving = ref(false)
 const form = ref<Settings | null>(null)
@@ -159,7 +170,8 @@ async function saveCds() {
   if (!cds.value) return
   savingCds.value = true
   try {
-    cds.value = await api.cds.saveSettings(cds.value)
+    const { roll, ...other } = cds.value
+    cds.value = await api.cds.saveSettings(isAdmin ? { ...other, roll } : other)
     ElMessage.success('Настройки CDS сохранены')
   } catch (e: any) {
     ElMessage.error(e.message)

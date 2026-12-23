@@ -16,13 +16,17 @@ from sqlalchemy.orm import Session
 from cds_common.db import get_session
 from cds_common.errors import NotFound
 
+from .cds.application import series_result
 from .models import CdsEntity, CdsHistory, CdsState, CurveDefinition
 
 router = APIRouter(prefix="/v1", tags=["Модельные котировки CDS"])
 
 
 class CdsQuoteOut(BaseModel):
-    tenor: str = Field(description="Стандартный срок", examples=["5Y"])
+    tenor: str | None = Field(description="Стандартный срок, null у промежуточных серий", examples=["5Y"])
+    ticker: str | None = Field(None, description="Тикер СПФИ в квартальной сетке")
+    on_the_run: bool | None = Field(None, description="Серия соответствует стандартному сроку на дату кривой")
+    model_only: bool | None = Field(None, description="Срок вне сетки СПФИ, биржевого тикера нет")
     maturity: date = Field(description="Плановая дата прекращения стандартного контракта СПФИ")
     par_spread_bp: float = Field(description="Модельный мид: par spread, б.п.", examples=[190.54])
     qs_bp: float = Field(description="Котировка спредом (QS): плоская кривая с Rq, б.п.", examples=[190.67])
@@ -33,6 +37,7 @@ class CdsQuoteOut(BaseModel):
 
 
 class CdsCurveOut(BaseModel):
+    roll: Literal["semiannual", "quarterly"] | None = None
     entity: str = Field(description="Код контрольного лица", examples=["VEB"])
     name: str
     credit_curve: str | None = Field(description="Кредитная кривая облигаций, из которой построена CDS-кривая")
@@ -62,26 +67,35 @@ def _snapshot(s: Session, entity: CdsEntity, as_of: date | None) -> CdsState | C
     return hist
 
 
-def curve_out(entity: CdsEntity, snap: CdsState | CdsHistory, credit_curve: str | None, requested: date | None) -> dict[str, Any]:
+def curve_out(entity: CdsEntity, snap: CdsState | CdsHistory, credit_curve: str | None, requested: date | None,
+              quarterly_result: dict | None = None, otr_only: bool = False) -> dict[str, Any]:
     res, is_state = snap.result, isinstance(snap, CdsState)
+    quarterly = quarterly_result is not None
+    quotes = ([r for r in quarterly_result["series"] if not otr_only or r["on_the_run"]]
+              if quarterly_result is not None else res["table"])
     return {
-        "entity": entity.code, "name": entity.name, "credit_curve": credit_curve, "standard_coupon_bp": entity.standard_coupon_bp,
+        **({"roll": quarterly_result["roll"]} if quarterly_result is not None else {}),
+        "entity": entity.code, "name": entity.name, "credit_curve": credit_curve,
+        "standard_coupon_bp": snap.inputs.get("standard_coupon_bp", entity.standard_coupon_bp),
         "recovery": res["recovery"], "recovery_quote": res["recovery_quote"],
         "conventions": (snap.inputs.get("conventions") or {}).get("name", "SPFI_STD"),
         "as_of_date": snap.as_of_date, "effective_date": res["effective_date"], "requested_date": requested,
         "stale": bool(requested and snap.as_of_date < requested), "kind": "current" if is_state else "history",
         "version": None if is_state else snap.version, "published_at": snap.calculated_at if is_state else snap.created_at,
-        "quotes": [{"tenor": r["tenor"], "maturity": r["maturity"], "par_spread_bp": r["par_spread_bp"], "qs_bp": r["qs_bp"],
+        "quotes": [{**({"ticker": r["ticker"], "on_the_run": r["on_the_run"], "model_only": r["model_only"]} if quarterly else {}),
+                    "tenor": r["tenor"], "maturity": r["maturity"], "par_spread_bp": r["par_spread_bp"], "qs_bp": r["qs_bp"],
                     "puf_pct": {k: v * 100.0 for k, v in r["puf"].items()}, "survival": r["survival"], "excluded": bool(r.get("dropped"))}
-                   for r in res["table"]],
+                   for r in quotes],
     }
 
 
 DATE_HELP = "Дата (YYYY-MM-DD): CDS-кривая, действовавшая на эту дату (последняя рассчитанная не позже неё). Пусто — текущая (онлайн)."
 
 
-@router.get("/cds", response_model=list[CdsCurveOut], summary="Модельные котировки CDS по всем контрольным лицам")
+@router.get("/cds", response_model=list[CdsCurveOut], response_model_exclude_unset=True, summary="Модельные котировки CDS по всем контрольным лицам")
 def cds(date_: date | None = Query(None, alias="date", description=DATE_HELP),
+        quarterly: bool = Query(False, description="Сетка СПФИ и дополнительные модельные сроки без тикера"),
+        otr_only: bool = Query(False, description="Только on-the-run (включает quarterly)"),
         entity: list[str] = Query(default=[], description="Коды контрольных лиц (можно несколько); пусто — все активные"),
         s: Session = Depends(get_session)) -> list[dict[str, Any]]:
     """Par spread, QS и PUF стандартных контрактов СПФИ на стандартных сроках — онлайн или за дату."""
@@ -93,12 +107,15 @@ def cds(date_: date | None = Query(None, alias="date", description=DATE_HELP),
     for e in s.scalars(stmt):
         snap = _snapshot(s, e, date_)
         if snap is not None:
-            out.append(curve_out(e, snap, codes.get(e.credit_curve_id), date_))
+            result = series_result(s, e, snap) if quarterly or otr_only else None
+            out.append(curve_out(e, snap, codes.get(e.credit_curve_id), date_, result, otr_only))
     return out
 
 
-@router.get("/cds/{code}", response_model=CdsCurveOut, summary="Модельные котировки CDS одного контрольного лица")
+@router.get("/cds/{code}", response_model=CdsCurveOut, response_model_exclude_unset=True, summary="Модельные котировки CDS одного контрольного лица")
 def cds_entity(code: str, date_: date | None = Query(None, alias="date", description=DATE_HELP),
+               quarterly: bool = Query(False, description="Сетка СПФИ и дополнительные модельные сроки без тикера"),
+               otr_only: bool = Query(False, description="Только on-the-run (включает quarterly)"),
                s: Session = Depends(get_session)) -> dict[str, Any]:
     e = s.scalars(select(CdsEntity).where(CdsEntity.code == code)).first()
     if e is None:
@@ -107,4 +124,5 @@ def cds_entity(code: str, date_: date | None = Query(None, alias="date", descrip
     if snap is None:
         raise NotFound(f"CDS-кривая {code} ещё не рассчитана" if date_ is None else f"Нет CDS-кривой {code} на {date_} или раньше")
     curve = s.get(CurveDefinition, e.credit_curve_id)
-    return curve_out(e, snap, curve.code if curve else None, date_)
+    result = series_result(s, e, snap) if quarterly or otr_only else None
+    return curve_out(e, snap, curve.code if curve else None, date_, result, otr_only)

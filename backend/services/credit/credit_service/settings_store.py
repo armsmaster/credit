@@ -23,6 +23,7 @@ DEFAULTS: dict[str, Any] = {
     "dema": {"half_life_hours": None, "lookback_days": 90},
     # CDS pricing; open questions to NCC / Sber of the specification are settings, not code
     "cds": {
+        "roll": "semiannual",
         "recovery_quote": 0.40,  # R_q of the QS <-> PUF convention (not a recovery estimate)
         "tenors": ["6M", "1Y", "2Y", "3Y", "4Y", "5Y"],
         "coupons_bp": [100, 500],

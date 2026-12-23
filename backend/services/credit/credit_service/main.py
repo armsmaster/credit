@@ -14,7 +14,8 @@ app = create_app(settings, [router, trades_router, cds_router, cds_calendars], t
 mount_public_api(
     app, [public_router], title="CDS — открытый API котировок CDS",
     description=(
-        "Публикация модельных котировок CDS на стандартных сроках: par spread (модельный мид), QS и PUF при стандартных "
+        "Модельные котировки CDS по стандартным срокам или всей квартальной сетке (quarterly=true) с фильтром OTR (otr_only=true). "
+        "Доступны par spread (модельный мид), QS и PUF при стандартных "
         "купонах стандартных контрактов СПФИ по CDS-кривым контрольных лиц — онлайн (текущая кривая) и за дату "
         "(кривая, действовавшая на дату). Только чтение, авторизация не нужна."
     ),

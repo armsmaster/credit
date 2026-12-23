@@ -46,31 +46,12 @@
       <el-card shadow="never" class="mb">
         <template #header>
           <div class="card-head">
-            <b>Котировки по стандартным срокам (СПФИ)</b>
+            <b>Квартальные серии СПФИ</b>
+            <span class="muted">{{ snap.result.roll === 'quarterly' ? 'Квартальный' : 'Полугодовой' }} ролл · купон {{ Math.round(snap.result.standard_coupon * 1e4) }} б.п.</span>
             <span class="muted">Дата начала срока {{ formatDate(snap.result.effective_date) }}<template v-if="rebate"> · ребейт с {{ formatDate(rebate.rebate_start) }}, {{ rebateDays }} дн.</template></span>
           </div>
         </template>
-        <el-table :data="snap.result.table" size="small" border :row-class-name="({ row }: any) => (row.dropped ? 'dropped' : '')">
-          <el-table-column prop="tenor" label="Срок" width="60" />
-          <el-table-column label="Погашение" width="105"><template #default="{ row }">{{ formatDate(row.maturity) }}</template></el-table-column>
-          <el-table-column label="Par из облигаций, б.п." width="110" align="right">
-            <template #header><el-tooltip content="Модельный par spread стандартного контракта на кредитной кривой по облигациям"><span>Par из облигаций, б.п.</span></el-tooltip></template>
-            <template #default="{ row }">{{ num(row.par_bond_bp, 2) }}</template>
-          </el-table-column>
-          <el-table-column label="Базис, б.п." width="80" align="right"><template #default="{ row }">{{ num(row.basis_bp, 1) }}</template></el-table-column>
-          <el-table-column label="Par spread, б.п." width="100" align="right"><template #default="{ row }"><b>{{ num(row.par_spread_bp, 2) }}</b></template></el-table-column>
-          <el-table-column label="QS, б.п." width="90" align="right">
-            <template #header><el-tooltip content="Котируемый спред: спред плоской кривой с Rq, при котором PUF = 0 (справочно; цена на СПФИ — PUF)"><span>QS, б.п.</span></el-tooltip></template>
-            <template #default="{ row }">{{ num(row.qs_bp, 2) }}</template>
-          </el-table-column>
-          <el-table-column v-for="c in snap.result.coupons" :key="c" :label="`PUF ${Math.round(c * 1e4)} б.п., %`" width="105" align="right">
-            <template #header><el-tooltip content="Единоразовая премия в % номинала при купоне; плюс — платит покупатель защиты"><span>PUF {{ Math.round(c * 1e4) }} б.п., %</span></el-tooltip></template>
-            <template #default="{ row }"><span :class="{ std: Math.round(c * 1e4) === entity!.standard_coupon_bp }">{{ num(row.puf[String(Math.round(c * 1e4))] * 100, 3) }}</span></template>
-          </el-table-column>
-          <el-table-column label="Дожитие" width="85" align="right"><template #default="{ row }">{{ num(row.survival, 4) }}</template></el-table-column>
-          <el-table-column label="RPV01 чист." width="90" align="right"><template #default="{ row }">{{ num(row.rpv01_clean, 4) }}</template></el-table-column>
-          <el-table-column label="λ участка, %" min-width="90" align="right"><template #default="{ row }">{{ row.lambda == null ? 'искл.' : num(row.lambda * 100, 3) }}</template></el-table-column>
-        </el-table>
+        <CdsSeriesTable :groups="groups" detail />
       </el-card>
 
       <div class="charts">
@@ -82,14 +63,15 @@
         <template #header>
           <div class="card-head">
             <b>График платежей стандартного контракта</b>
-            <el-radio-group v-model="scheduleTenor" size="small">
-              <el-radio-button v-for="r in snap.result.table" :key="r.tenor" :value="r.tenor">{{ r.tenor }}</el-radio-button>
-            </el-radio-group>
+            <el-select v-model="scheduleMaturity" size="small" filterable style="width: 300px" aria-label="Контракт для графика платежей">
+              <el-option v-for="r in snap.result.series" :key="r.maturity" :value="r.maturity"
+                :label="[r.ticker || 'Только модель', formatDate(r.maturity), r.tenor].filter(Boolean).join(' · ')" />
+            </el-select>
             <span class="muted">номинал</span>
             <AmountInput v-model="notional" size="small" width="150px" inline-caption />
           </div>
         </template>
-        <CdsScheduleTable :contract="scheduleRow" :coupon="entity.standard_coupon_bp / 1e4" :notional="notional ?? 0" />
+        <CdsScheduleTable :contract="scheduleRow" :coupon="snap.result.standard_coupon" :notional="notional ?? 0" />
       </el-card>
     </template>
 
@@ -109,9 +91,9 @@ import { api } from '../api'
 import CdsEntityDialog from '../components/CdsEntityDialog.vue'
 import AmountInput from '../components/AmountInput.vue'
 import CdsScheduleTable from '../components/CdsScheduleTable.vue'
+import CdsSeriesTable from '../components/CdsSeriesTable.vue'
 import EChart from '../components/EChart.vue'
-import { num } from '../format'
-import type { CdsEntity, CdsSnapshot } from '../types'
+import type { CdsEntity, CdsSnapshot, CdsSeriesGroup } from '../types'
 
 const route = useRoute()
 const isOperator = getPlatform().hasRole(Role.Operator)
@@ -123,28 +105,43 @@ const historySnap = ref<CdsSnapshot | null>(null)
 const history = ref<{ as_of_date: string; versions: number; edited: boolean }[]>([])
 const historyKey = ref<string | null>(null)
 const tenors = ref<string[]>([])
-const scheduleTenor = ref('5Y')
+const chosenMaturity = ref('')
 const notional = ref<number | null>(100_000_000)
 const dialogOpen = ref(false)
 const recalculating = ref(false)
 const exporting = ref(false)
 
 const snap = computed(() => (tab.value === 'current' ? state.value : historySnap.value))
-const scheduleRow = computed(() => snap.value?.result.table.find((r) => r.tenor === scheduleTenor.value) ?? snap.value?.result.table.at(-1) ?? null)
+const groups = computed<CdsSeriesGroup[]>(() => {
+  const s = snap.value
+  return s ? [{ code: s.entity_code, name: s.entity_name, date: s.as_of_date, version: s.version,
+    coupon: Math.round(s.result.standard_coupon * 1e4), roll: s.result.roll, rows: s.result.series, warnings: s.result.warnings }] : []
+})
+const scheduleRow = computed(() => {
+  const rows = snap.value?.result.series ?? []
+  return rows.find(r => r.maturity === chosenMaturity.value) ?? rows.find(r => r.tenor === '5Y') ?? rows.at(-1) ?? null
+})
+const scheduleMaturity = computed({
+  get: () => scheduleRow.value?.maturity ?? '',
+  set: (value: string) => { chosenMaturity.value = value },
+})
 const rebate = computed(() => snap.value?.result.table[0]?.rebate_start ? snap.value.result.table[0] : null)
 const rebateDays = computed(() => (rebate.value ? Math.round((new Date(rebate.value.rebate_end!).getTime() - new Date(rebate.value.rebate_start!).getTime()) / 86400000) : 0))
 
 const spreadOption = computed(() => {
-  const t = snap.value?.result.table ?? []
+  const t = snap.value?.result.series ?? []
   return {
     animation: false,
     grid: { left: 50, right: 16, top: 30, bottom: 30 },
     legend: { top: 0 },
     tooltip: { trigger: 'axis', valueFormatter: (v: unknown) => (typeof v === 'number' ? v.toFixed(2) : String(v)) },
-    xAxis: { type: 'category', data: t.map((r) => r.tenor) },
+    xAxis: { type: 'category', data: t.map(r => [r.ticker?.slice(-3) || formatDate(r.maturity), r.tenor].filter(Boolean).join(' · ')),
+      axisLabel: { hideOverlap: true } },
     yAxis: { type: 'value', scale: true, name: 'б.п.' },
     series: [
-      { name: 'Par spread CDS', type: 'line', data: t.map((r) => r.par_spread_bp), lineStyle: { width: 2, color: '#1f4e79' }, itemStyle: { color: '#1f4e79' } },
+      { name: 'Par spread CDS', type: 'line', showAllSymbol: true, data: t.map(r => ({ value: r.par_spread_bp,
+        symbol: r.on_the_run ? 'diamond' : 'circle', symbolSize: r.on_the_run ? 12 : 4 })), z: 5,
+        lineStyle: { width: 2, color: '#1f4e79' }, itemStyle: { color: '#1f4e79' } },
       { name: 'QS', type: 'line', data: t.map((r) => r.qs_bp), lineStyle: { type: 'dashed', color: '#e6a23c' }, itemStyle: { color: '#e6a23c' } },
       { name: 'Par из облигаций', type: 'scatter', data: t.map((r) => r.par_bond_bp), itemStyle: { color: '#909399' } },
     ],
@@ -277,11 +274,5 @@ onMounted(async () => {
 }
 .mt {
   margin-top: 12px;
-}
-.std {
-  font-weight: 700;
-}
-:deep(.dropped) {
-  color: var(--el-color-danger);
 }
 </style>

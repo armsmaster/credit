@@ -229,6 +229,7 @@ class CdsEntity(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     code: Mapped[str] = mapped_column(Text, unique=True)
+    exchange_code: Mapped[str | None] = mapped_column(Text)
     name: Mapped[str] = mapped_column(Text)
     inn: Mapped[str | None] = mapped_column(Text)
     ogrn: Mapped[str | None] = mapped_column(Text)
@@ -249,7 +250,7 @@ class _CdsSnapshot:
     as_of_date: Mapped[date] = mapped_column(Date)
     inputs: Mapped[dict[str, Any]] = mapped_column(JSONB)  # credit curve, discount curve, hazard, settings used
     result: Mapped[dict[str, Any]] = mapped_column(JSONB)
-    trigger: Mapped[str] = mapped_column(Text)  # credit_curve | rates | entity | manual
+    trigger: Mapped[str] = mapped_column(Text)  # credit_curve | rates | entity | manual | roll
 
 
 class CdsState(_CdsSnapshot, Base):

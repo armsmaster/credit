@@ -15,6 +15,7 @@ from typing import Any
 
 from dateutil.relativedelta import relativedelta
 from openpyxl import Workbook
+from openpyxl.styles import PatternFill
 
 from cds_common import xlsx as X
 
@@ -315,6 +316,30 @@ def _summary_row(ws, r: int, key: str, c: dict[str, Any], coupons: list[float], 
     return a
 
 
+def _series_sheet(wb: Workbook, result: dict[str, Any]) -> None:
+    ws = wb.create_sheet("Серии СПФИ")
+    roll = "квартальный" if result["roll"] == "quarterly" else "полугодовой"
+    standard = round(result["standard_coupon"] * BP)
+    coupons = sorted((round(cp * BP) for cp in result["coupons"]), key=lambda c: c != standard)
+    X.put(ws, 1, 1, f"Модельные цены на {result['valuation_date']} · ролл {roll} · стандартный купон {standard} б.п.", font=X.TITLE_FONT)
+    columns = [("Тикер", 22, None), ("Погашение", 16, None), ("On-the-run", 14, None),
+               *[(f"PUF {cp} б.п., %", 16, None) for cp in coupons],
+               ("QS, б.п.", 13, None), ("Par, б.п.", 13, None), ("Дожитие", 14, None), ("RPV01 чист.", 15, None),
+               ("Ребейт, % ном.", 16, "С позиции покупателя защиты при стандартном купоне")]
+    X.header(ws, 3, columns)
+    accent = PatternFill("solid", fgColor="DFEEFF")
+    for i, row in enumerate(result["series"], 4):
+        values = [(row["ticker"] or "Только модель", None), (date.fromisoformat(row["maturity"]), X.DATE),
+                  (row["tenor"], None), *[(row["puf"][str(cp)] * 100, X.PCT4) for cp in coupons],
+                  (row["qs_bp"], X.BP), (row["par_spread_bp"], X.BP), (row["survival"], "0.0000%"),
+                  (row["rpv01_clean"], X.NUM6), (-row["rebate_year_frac"] * standard / 100, X.PCT4)]
+        for j, (value, fmt) in enumerate(values, 1):
+            X.put(ws, i, j, value, fmt=fmt, fill=accent if row["on_the_run"] else None,
+                  bold=row["on_the_run"] and j in (1, 3, 4))
+    ws.freeze_panes = "D4"
+    ws.auto_filter.ref = f"A3:{X.col(len(columns))}{ws.max_row}"
+
+
 def build_curve(snap: dict[str, Any]) -> bytes:
     res, inputs = snap["result"], snap["inputs"]
     valuation = date.fromisoformat(res["valuation_date"])
@@ -357,6 +382,8 @@ def build_curve(snap: dict[str, Any]) -> bytes:
         cc = X.col(cols[f"puf_c{cp}"])
         X.check_format(ws, f"{cc}{h + 1}:{cc}{last}", 1e-8)
     ws.freeze_panes = ws.cell(row=h + 1, column=2)
+    if "series" in res:
+        _series_sheet(book.wb, res)
     return book.finish()
 
 

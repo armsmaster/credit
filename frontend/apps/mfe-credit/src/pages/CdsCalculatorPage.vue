@@ -8,7 +8,7 @@
       <el-card shadow="never">
         <el-form label-position="top" size="default">
           <el-form-item label="Контрольное лицо">
-            <el-select v-model="req.entity_code" filterable style="width: 100%" @change="onEntity">
+            <el-select v-model="req.entity_code" filterable style="width: 100%" @change="req.version = null; onEntity()">
               <el-option v-for="e in entities" :key="e.code" :value="e.code" :label="`${e.code} — ${e.name}`" :disabled="!e.state" />
             </el-select>
           </el-form-item>
@@ -21,7 +21,8 @@
           </el-form-item>
           <div class="two">
             <el-form-item label="Кривая на дату">
-              <el-date-picker v-model="req.as_of_date" type="date" value-format="YYYY-MM-DD" placeholder="текущая" style="width: 100%" />
+              <el-date-picker v-model="req.as_of_date" type="date" value-format="YYYY-MM-DD" placeholder="текущая" style="width: 100%" @change="req.version = null" />
+              <span v-if="req.version" class="hint">История · версия {{ req.version }}</span>
             </el-form-item>
             <el-form-item label="Дата сделки T">
               <el-date-picker v-model="req.trade_date" type="date" value-format="YYYY-MM-DD" placeholder="= дата кривой" style="width: 100%" />
@@ -30,14 +31,21 @@
           <el-form-item label="Плановая дата прекращения">
             <div class="maturity">
               <el-radio-group v-model="maturityMode">
-                <el-radio-button value="tenor">стандартный срок</el-radio-button>
-                <el-radio-button value="date">дата</el-radio-button>
+                <el-radio-button value="tenor">Срок</el-radio-button>
+                <el-radio-button v-if="req.profile === 'SPFI_STD'" value="ticker">Тикер</el-radio-button>
+                <el-radio-button value="date">Дата</el-radio-button>
               </el-radio-group>
               <el-select v-if="maturityMode === 'tenor'" v-model="req.tenor" class="grow">
                 <el-option v-for="t in tenors" :key="t" :value="t" />
               </el-select>
+              <el-select v-else-if="maturityMode === 'ticker'" v-model="req.maturity" class="grow" filterable
+                :loading="loadingSeries" placeholder="Выберите серию СПФИ" no-data-text="Нет доступных серий">
+                <el-option v-for="r in series" :key="r.maturity" :value="r.maturity"
+                  :label="[r.ticker, formatDate(r.maturity), r.tenor ? 'OTR ' + r.tenor : ''].filter(Boolean).join(' · ')" />
+              </el-select>
               <el-date-picker v-else v-model="req.maturity" type="date" value-format="YYYY-MM-DD" class="grow" />
             </div>
+            <div v-if="maturityMode === 'ticker' && seriesError" class="quote-error">{{ seriesError }}</div>
           </el-form-item>
           <div class="two">
             <el-form-item label="Купон, б.п.">
@@ -80,8 +88,8 @@
             <el-input-number v-model="recoveryPct" :min="0" :max="95" :step="5" controls-position="right" placeholder="по кривой" />
           </el-form-item>
           <div class="actions">
-            <el-button type="primary" :loading="calculating" :disabled="!req.entity_code" @click="calculate">Рассчитать</el-button>
-            <el-button :disabled="!result" :loading="exporting" @click="exportExcel"><el-icon><Download /></el-icon>&nbsp;Excel</el-button>
+            <el-button type="primary" :loading="calculating" :disabled="!canCalculate" @click="calculate">Рассчитать</el-button>
+            <el-button :disabled="!result || !canCalculate" :loading="exporting" @click="exportExcel"><el-icon><Download /></el-icon>&nbsp;Excel</el-button>
           </div>
           <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon />
         </el-form>
@@ -141,12 +149,39 @@ const QUOTE_HELP =
 const route = useRoute()
 const entities = ref<CdsEntity[]>([])
 const tenors = ref<string[]>(['6M', '1Y', '2Y', '3Y', '4Y', '5Y'])
-const maturityMode = ref<'tenor' | 'date'>('tenor')
+const maturityMode = ref<'tenor' | 'date' | 'ticker'>('tenor')
+const series = ref<Awaited<ReturnType<typeof api.cds.series>>>([])
+const seriesError = ref('')
+const loadingSeries = ref(false)
 const req = ref<CdsContractRequest>({ entity_code: '', profile: 'SPFI_STD', side: 'buyer', tenor: '5Y', coupon_bp: 100, notional: 100_000_000, upfront_pct: null, qs_bp: null })
 const result = ref<CdsContractResult | null>(null)
 const error = ref('')
 const calculating = ref(false)
 const exporting = ref(false)
+const canCalculate = computed(() => !!req.value.entity_code && (maturityMode.value === 'tenor' ? !!req.value.tenor :
+  maturityMode.value === 'date' ? !!req.value.maturity : !loadingSeries.value && series.value.some(r => r.maturity === req.value.maturity)))
+
+watch([maturityMode, () => req.value.entity_code, () => req.value.as_of_date, () => req.value.version, () => req.value.trade_date],
+  async (_, __, onCleanup) => {
+    let stale = false
+    onCleanup(() => { stale = true })
+    series.value = []
+    seriesError.value = ''
+    loadingSeries.value = false
+    if (maturityMode.value !== 'ticker' || !req.value.entity_code) return
+    loadingSeries.value = true
+    try {
+      const { entity_code, as_of_date, version, trade_date } = req.value
+      const options = await api.cds.series({ entity_code, as_of_date, version, trade_date })
+      if (stale) return
+      series.value = options
+      if (!options.some(r => r.maturity === req.value.maturity)) req.value.maturity = null
+    } catch (e: any) {
+      if (!stale) seriesError.value = e.message
+    } finally {
+      if (!stale) loadingSeries.value = false
+    }
+  })
 
 // trade quote: the field the user typed in (source) and the derived one
 const quoteSource = ref<'qs' | 'puf' | null>(null)
@@ -168,7 +203,7 @@ function body(): CdsContractRequest {
   return {
     ...req.value,
     tenor: maturityMode.value === 'tenor' ? req.value.tenor : null,
-    maturity: maturityMode.value === 'date' ? req.value.maturity : null,
+    maturity: maturityMode.value === 'tenor' ? null : req.value.maturity,
     upfront_pct: spfi ? (req.value.upfront_pct ?? null) : null,
     qs_bp: spfi ? (req.value.qs_bp ?? null) : null,
     quote_input: spfi ? quoteSource.value : null,
@@ -196,7 +231,7 @@ function scheduleQuote(delay = 350) {
 
 async function convertQuote() {
   const src = quoteSource.value
-  if (!src || req.value.profile !== 'SPFI_STD' || !req.value.entity_code) return
+  if (!src || req.value.profile !== 'SPFI_STD' || !canCalculate.value) return
   const my = ++quoteSeq
   if (isEmpty(src === 'qs' ? req.value.qs_bp : req.value.upfront_pct)) {
     setDerived(src, null)
@@ -234,14 +269,23 @@ watch(
   [
     () => req.value.entity_code,
     () => req.value.as_of_date,
+    () => req.value.version,
+    () => req.value.profile,
     () => req.value.trade_date,
     () => req.value.tenor,
     () => req.value.maturity,
     maturityMode,
     () => req.value.coupon_bp,
     () => req.value.notional,
+    canCalculate,
   ],
   () => {
+    result.value = null
+    error.value = ''
+    quoteSeq++
+    quote.value = null
+    quoteError.value = ''
+    if (!canCalculate.value && quoteSource.value) setDerived(quoteSource.value, null)
     if (quoteSource.value) scheduleQuote(500)
   },
 )
@@ -291,6 +335,13 @@ onMounted(async () => {
     const preset = (route.query.entity as string) || list.find((e) => e.state)?.code || ''
     req.value.entity_code = preset
     onEntity()
+    if (typeof route.query.maturity === 'string') {
+      req.value.as_of_date = typeof route.query.as_of_date === 'string' ? route.query.as_of_date : null
+      req.value.version = Number(route.query.version) || null
+      req.value.coupon_bp = Number(route.query.coupon) || req.value.coupon_bp
+      req.value.maturity = route.query.maturity
+      maturityMode.value = route.query.ticker ? 'ticker' : 'date'
+    }
   } catch (e: any) {
     ElMessage.error(e.message)
   }
@@ -326,6 +377,7 @@ onMounted(async () => {
 }
 .maturity {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   width: 100%;
@@ -334,7 +386,7 @@ onMounted(async () => {
   flex: none;
 }
 .maturity .grow {
-  flex: 1;
+  flex: 1 1 175px;
   min-width: 0;
 }
 .quote {

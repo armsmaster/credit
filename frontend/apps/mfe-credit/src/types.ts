@@ -320,6 +320,7 @@ export interface RateCurveDef {
 
 // ------------------------------------------------------------------ CDS
 export interface CdsSettings {
+  roll: 'semiannual' | 'quarterly'
   recovery_quote: number
   tenors: string[]
   coupons_bp: number[]
@@ -404,7 +405,38 @@ export interface CdsTenorRow extends CdsContract {
   qs_bp: number
 }
 
+export interface CdsSeriesQuote {
+  ticker: string | null
+  maturity: string
+  on_the_run: boolean
+  model_only: boolean
+  tenor: string | null
+  puf: Record<string, number>
+  qs_bp: number
+  par_spread_bp: number
+  survival: number
+  rpv01_clean: number
+  dropped: boolean
+  par_bond_bp?: number
+  basis_bp?: number | null
+  lambda?: number | null
+}
+
+export interface CdsSeriesGroup {
+  code: string
+  name: string
+  date: string
+  version?: number | null
+  coupon: number
+  roll: CdsSettings['roll']
+  rows: CdsSeriesQuote[]
+  warnings: string[]
+  inactive?: boolean
+}
+
 export interface CdsResult {
+  roll: CdsSettings['roll']
+  series: (CdsSeriesQuote & CdsContract)[]
   valuation_date: string
   effective_date: string
   recovery: number
@@ -433,6 +465,7 @@ export interface CdsSnapshot {
 }
 
 export interface CdsEntity {
+  exchange_code: string | null
   code: string
   name: string
   inn: string | null
@@ -456,6 +489,9 @@ export interface CdsEntity {
     trigger_title: string
     recovery: number
     tenors: { tenor: string; par_spread_bp: number; qs_bp: number; puf: Record<string, number> }[]
+    roll?: CdsSettings['roll']
+    standard_coupon_bp?: number
+    series?: CdsSeriesQuote[]
     warnings: string[]
   } | null
   warning?: string | null
@@ -463,6 +499,7 @@ export interface CdsEntity {
 
 export interface CdsContractRequest {
   entity_code: string
+  version?: number | null
   as_of_date?: string | null
   profile: 'SPFI_STD' | 'SBER_OTC'
   trade_date?: string | null

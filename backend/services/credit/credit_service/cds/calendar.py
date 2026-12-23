@@ -19,6 +19,11 @@ class BusinessCalendar:
     exceptions: Mapping[date, bool] = field(default_factory=dict)  # date -> is business day
     base: "BusinessCalendar | None" = None
 
+    def snapshot(self) -> dict[str, bool]:
+        days = self.base.snapshot() if self.base else {}
+        days.update({d.isoformat(): working for d, working in self.exceptions.items()})
+        return days
+
     def is_business_day(self, d: date) -> bool:
         if d in self.exceptions:
             return self.exceptions[d]

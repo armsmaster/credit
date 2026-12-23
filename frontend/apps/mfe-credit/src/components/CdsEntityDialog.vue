@@ -5,7 +5,10 @@
         <el-form-item label="Код" required>
           <el-input v-model="f.code" :disabled="!!entity" placeholder="GAZP" />
         </el-form-item>
-        <el-form-item label="Название" required class="span2">
+        <el-form-item label="Биржевой код СПФИ">
+          <el-input v-model="f.exchange_code" clearable :placeholder="f.code || 'По умолчанию как код'" maxlength="32" />
+        </el-form-item>
+        <el-form-item label="Название" required>
           <el-input v-model="f.name" placeholder="ПАО «Газпром»" />
         </el-form-item>
         <el-form-item label="ИНН"><el-input v-model="f.inn" /></el-form-item>
@@ -76,7 +79,7 @@ const emit = defineEmits<{ close: []; saved: [CdsEntity] }>()
 const curves = ref<Definition[]>([])
 const saving = ref(false)
 const blank = () => ({
-  code: '', name: '', inn: '', ogrn: '', lei: '', reference_obligation: '', credit_curve_code: '', standard_coupon_bp: 100,
+  code: '', exchange_code: '', name: '', inn: '', ogrn: '', lei: '', reference_obligation: '', credit_curve_code: '', standard_coupon_bp: 100,
   max_tenor: '5Y', recovery_override: null as number | null, doc_basis_bp: 0, basis_bp: {} as Record<string, number | undefined>, is_active: true,
 })
 const f = ref(blank())
@@ -100,7 +103,8 @@ const recoveryPct = computed({
 async function save() {
   saving.value = true
   try {
-    const body: Record<string, unknown> = { ...f.value }
+    const { state, ...fields } = f.value as typeof f.value & { state?: unknown }
+    const body: Record<string, unknown> = { ...fields, exchange_code: f.value.exchange_code?.trim().toUpperCase() || null }
     for (const k of ['inn', 'ogrn', 'lei', 'reference_obligation']) if (!body[k]) body[k] = null
     body.basis_bp = Object.fromEntries(Object.entries(f.value.basis_bp).filter(([, v]) => v != null && v !== 0))
     const saved = props.entity ? await api.cds.updateEntity(props.entity.code, body) : await api.cds.createEntity(body)

@@ -92,9 +92,13 @@ def add_months(d: date, n: int) -> date:
     return date(d.year + y, m + 1, d.day)
 
 
-def anchor_cds_date(effective: date) -> date:
-    """Anchor CDS date of the SPFI specification (semi-annual roll): 20 Dec for E in [20 Sep; 19 Mar],
-    20 Jun for E in [20 Mar; 19 Sep]."""
+def anchor_cds_date(effective: date, roll: str = "semiannual") -> date:
+    """OTR anchor. The quarterly convention rolls to the next unadjusted CDS date.
+    The SPFI semiannual convention is also used for the exchange maturity ceiling."""
+    if roll == "quarterly":
+        return cds_date_after(effective)
+    if roll != "semiannual":
+        raise ValueError("Неизвестная частота ролла CDS")
     y = effective.year
     if date(y, 3, 20) <= effective <= date(y, 9, 19):
         return date(y, 6, 20)
@@ -103,8 +107,8 @@ def anchor_cds_date(effective: date) -> date:
     return date(y - 1, 12, 20)
 
 
-def standard_maturity(effective: date, tenor: str) -> date:
-    return add_months(anchor_cds_date(effective), TENOR_MONTHS[tenor])
+def standard_maturity(effective: date, tenor: str, roll: str = "semiannual") -> date:
+    return add_months(anchor_cds_date(effective, roll), TENOR_MONTHS[tenor])
 
 
 # ---------------------------------------------------------------------------

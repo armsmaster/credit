@@ -1,7 +1,7 @@
 """CDS curve of a reference entity from its bond credit curve (level 3 of the specification).
 
 1. Model par spreads of standard SPFI contracts (trade date = curve date, standard maturities 6M–5Y,
-   semi-annual roll) on the hazard curve of the bond credit curve.
+   configured roll) on the hazard curve of the bond credit curve.
 2. Add the CDS–bond basis b(T) per tenor (manual, 0 by default).
 3. Sequential bootstrap of a piecewise-constant hazard curve λ(t) on (T_{i−1}, T_i] from these par
    spreads with the valuation recovery R.
@@ -25,6 +25,7 @@ from .isda import (
     BracketError,
     Schedule,
     build_schedule,
+    cds_date_after,
     cds_legs,
     price,
     price_legs,
@@ -50,6 +51,9 @@ class CurveInputs:
     conv: Conventions
     cal: BusinessCalendar
     warnings: list[str] = field(default_factory=list)
+    roll: str = "semiannual"
+    exchange_code: str = ""
+    max_tenor: str | None = None
 
 
 def schedule_rows(sched: Schedule, legs, coupon: float) -> list[dict[str, Any]]:
@@ -97,13 +101,47 @@ def contract_result(sched: Schedule, valuation: date, hc: HazardCurve, dc: Disco
     }
 
 
+MONTH_CODES = {3: "H", 6: "M", 9: "U", 12: "Z"}
+
+
+def series_dates(trade: date, effective: date, cal: BusinessCalendar, symbol: str, max_tenor: str) -> dict[date, str]:
+    """NCC §3.6.1: the exchange ceiling uses the SPFI anchor even for a quarterly model roll."""
+    first = cal.add_business_days(trade, 3)
+    last = standard_maturity(effective, max_tenor)
+    maturity = cds_date_after(effective)
+    dates = {}
+    while maturity <= last:
+        if maturity >= first:
+            dates[maturity] = f"CDS {symbol}{MONTH_CODES[maturity.month]}{maturity:%y}"
+        maturity = cds_date_after(maturity)
+    return dates
+
+
+def price_series(inp: CurveInputs, hc: HazardCurve, effective: date, table: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Price the exchange strip on the bootstrapped curve. Reuse exact tenor quotes, including excluded nodes."""
+    dates = series_dates(inp.valuation, effective, inp.cal, inp.exchange_code, inp.max_tenor or inp.tenors[-1])
+    nodes = {date.fromisoformat(r["maturity"]): r for r in table}
+    rows = []
+    for maturity in sorted(dates.keys() | nodes.keys()):
+        row = nodes.get(maturity)
+        if row is None:
+            sched = build_schedule(inp.valuation, maturity, inp.conv, inp.cal)
+            res = contract_result(sched, inp.valuation, hc, inp.discount, inp.conv, inp.recovery, inp.recovery_quote,
+                                  inp.standard_coupon, inp.coupons)
+            par_bond = price(sched, inp.valuation, inp.standard_coupon, inp.recovery, inp.conv, inp.discount, inp.bond_hazard)["par_spread"]
+            row = {**res, "tenor": None, "par_spread_bp": res["par_spread"] * 1e4, "qs_bp": res["qs"] * 1e4,
+                   "par_bond_bp": par_bond * 1e4, "basis_bp": None, "lambda": None, "dropped": False}
+        rows.append({**row, "ticker": dates.get(maturity), "on_the_run": maturity in nodes, "model_only": maturity not in dates})
+    return rows
+
+
 def build(inp: CurveInputs) -> dict[str, Any]:
     T, conv, cal, dc = inp.valuation, inp.conv, inp.cal, inp.discount
     eff = cal.add_business_days(T, conv.effective_lag_bd) if conv.effective_lag_bd else T
     warnings = list(inp.warnings)
     rows, quotes = [], []
     for tenor in inp.tenors:
-        mat = standard_maturity(eff, tenor)
+        mat = standard_maturity(eff, tenor, inp.roll)
         sched = build_schedule(T, mat, conv, cal)
         par_bond = price(sched, T, inp.standard_coupon, inp.recovery, conv, dc, inp.bond_hazard)["par_spread"]
         basis = float(inp.basis_bp.get(tenor) or 0.0) / 1e4
@@ -139,7 +177,7 @@ def build(inp: CurveInputs) -> dict[str, Any]:
             "par_spread_bp": res["par_spread"] * 1e4, "qs_bp": res["qs"] * 1e4,
         })
 
-    horizon = max(TENOR_MONTHS[t] for t in inp.tenors) + 12
+    horizon = TENOR_MONTHS[inp.max_tenor or inp.tenors[-1]] + 12
     monthly = []
     for k in range(horizon + 1):
         d = T + relativedelta(months=k)
@@ -155,6 +193,8 @@ def build(inp: CurveInputs) -> dict[str, Any]:
         "coupons": inp.coupons,
         "hazard": [{"t": t, "date": (T + timedelta(days=round(t * 365))).isoformat(), "lambda": lam} for t, lam in zip(times, lams)],
         "table": table,
+        "roll": inp.roll,
+        "series": price_series(inp, hc, eff, table),
         "monthly": monthly,
         "warnings": warnings,
     }
